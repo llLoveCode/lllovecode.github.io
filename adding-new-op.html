@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>给 PyTorch 加一个新算子：三后端脚手架的 14 个改动点 — 龙哥的技术笔记</title>
+<meta name="description" content="从 ops.h 到 conftest.py，一个算子要穿过 14 个文件。本文以 SiLU 的真实实现为基准，把每一处改动、为什么这么改，以及最容易漏的 4 个地方写清楚。">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <a class="brand" href="index.html">LLLoveCode<span>.</span></a>
+    <ul class="nav-links">
+      <li><a href="index.html">文章</a></li>
+      <li><a href="index.html#projects">项目</a></li>
+      <li><a href="index.html#about">关于</a></li>
+    </ul>
+  </div>
+</nav>
+
+<header class="article-head">
+  <div class="wrap">
+    <div class="article-kicker">
+      <span>2026-11-28</span>
+      <span class="tag">算子开发</span>
+      <span>约 18 分钟</span>
+    </div>
+    <h1>给 PyTorch 加一个新算子：三后端脚手架的 14 个改动点</h1>
+    <p class="article-lede">
+      一个算子从公式到三后端跑通，要穿过 14 个文件。这篇以 SiLU 的真实实现为基准，
+      把每一处改什么、为什么这么改，以及最容易漏的 4 个地方，全摊开写清楚。
+    </p>
+  </div>
+</header>
+
+<article class="article-body">
+<blockquote>
+<p>以 SiLU 的真实实现为基准。所有代码片段都能直接粘贴，不需要再翻别的文件。
+可复制的骨架在 <code>templates/new_op/</code>。</p>
+<p>全程约 15–30 分钟，其中 80% 时间花在<strong>推反向公式</strong>和<strong>调容差</strong>上，剩下都是填空题。</p>
+</blockquote>
+<hr>
+<h2>0. 先想清楚三件事</h2>
+<p>动手前把这三个答案写下来，能省掉后面一半返工：</p>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>前向公式 + 反向公式</strong></td>
+<td>反向先在纸上推完再写代码。SiLU 就是反面教材：把 <code>σ</code> 写成 <code>x·σ</code>，正向 20 个 shape 全过、反向 12 个全挂。</td>
+</tr>
+<tr>
+<td><strong>支持哪些 dtype</strong></td>
+<td>建议<strong>先只做 fp32</strong>。fp16/bf16 走 <code>x.float() → kernel → .to(dtype)</code> 的 cast 路径，功能正确但性能数字不代表 kernel 本身。</td>
+</tr>
+<tr>
+<td><strong>做哪些后端</strong></td>
+<td>CPU 必做（能本地验证）。CUDA 有卡就做。NPU 最后做，且要有真实 CANN 环境才能验。</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2>1. 改动清单</h2>
+<p>一共 14 处。<strong>加粗的是必须</strong>，其余可选。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>文件</th>
+<th>干什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><strong><code>csrc/cpu/XXX_cpu.cpp</code></strong></td>
+<td>CPU kernel（AVX-512 / AVX2 / scalar 三档 + 运行时 dispatch）</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>csrc/cuda/XXX_cuda.cu</code></td>
+<td>CUDA kernel（有卡才写）</td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>csrc/npu/XXX_npu.cpp</code></td>
+<td>NPU 实现（有 CANN 才写）</td>
+</tr>
+<tr>
+<td>4</td>
+<td><strong><code>csrc/ops.h</code></strong></td>
+<td>声明 <code>custom_ops::xxx_forward/backward</code> + 三个后端的子函数</td>
+</tr>
+<tr>
+<td>5</td>
+<td><strong><code>csrc/ops/XXX.cpp</code></strong></td>
+<td>dispatch 层，用 <code>DISPATCH_DEVICE</code> 按 device 分发</td>
+</tr>
+<tr>
+<td>6</td>
+<td><strong><code>csrc/python/binding.cpp</code></strong></td>
+<td>三处注册：pybind11 <code>m.def</code> / <code>TORCH_LIBRARY</code> <code>m.def</code> / 三个 <code>TORCH_LIBRARY_IMPL</code> <code>m.impl</code></td>
+</tr>
+<tr>
+<td>7</td>
+<td><strong><code>setup.py</code></strong></td>
+<td>把新源文件加进 <code>cpu_src</code> / <code>cuda_src</code> / <code>npu_src</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td><strong><code>custom_ops/autograd.py</code></strong></td>
+<td><code>torch.autograd.Function</code> 子类，接住 forward/backward</td>
+</tr>
+<tr>
+<td>9</td>
+<td><strong><code>custom_ops/functional.py</code></strong></td>
+<td><code>xxx(x)</code> 函数式接口 + dtype cast 路径</td>
+</tr>
+<tr>
+<td>10</td>
+<td><code>custom_ops/modules.py</code></td>
+<td><code>XXX(nn.Module)</code> 封装</td>
+</tr>
+<tr>
+<td>11</td>
+<td><strong><code>custom_ops/__init__.py</code></strong></td>
+<td>导出 <code>xxx</code> / <code>XXX</code></td>
+</tr>
+<tr>
+<td>12</td>
+<td><strong><code>tests/harness/reference.py</code></strong></td>
+<td>float64 参考实现（<strong>真值来源，不能省</strong>）</td>
+</tr>
+<tr>
+<td>13</td>
+<td><strong><code>tests/test_XXX_correctness.py</code></strong></td>
+<td>正确性测试（复制模板改名）</td>
+</tr>
+<tr>
+<td>14</td>
+<td><code>tests/bench_unified.py</code></td>
+<td>benchmark（加一个 op 配置）</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2>2. 逐步操作</h2>
+<h3>步骤 1 · CPU kernel</h3>
+<p>复制 <code>templates/new_op/cpu_kernel.cpp</code> → <code>csrc/cpu/XXX_cpu.cpp</code>，全文替换 <code>XXX</code>，然后只改两个函数：</p>
+<pre><code class="language-cpp">static inline float xxx_fwd_one(float x) {
+    // 你的前向公式
+}
+
+static inline float xxx_bwd_one(float x, float dy) {
+    // 你的反向公式（对 x 求导，再乘 dy）
+}
+</code></pre>
+<p>向量版同理，改 <code>xxx_fwd_vec_avx512</code> / <code>xxx_bwd_vec_avx512</code>。</p>
+<p><strong>三个不能动的结构</strong>（动了就编译不过或运行崩）：</p>
+<ol>
+<li><code>CpuArch</code> / <code>detect_cpu_arch()</code> 在 <code>cpu/cpu_helpers.h</code> 里，<strong>不要</strong>在这里重新定义，也<strong>不要</strong> include <code>dispatch.h</code>（那是层次倒挂）。</li>
+<li>AVX2 的 <code>_mm256_maskload_ps</code> 第二参数是 <code>__m256i</code> 向量掩码，不是 int。要这么造：
+   <code>cpp
+   _mm256_cmpgt_epi32(_mm256_set1_epi32(remain),
+                      _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7))</code></li>
+<li>循环变量和 <code>remain</code> 一律 <code>int64_t</code>。n 超过 2^31 时收窄成 int 会变负数，尾部判断直接错。</li>
+</ol>
+<hr>
+<h3>步骤 2 · CUDA kernel</h3>
+<p>复制 <code>templates/new_op/cuda_kernel.cu</code> → <code>csrc/cuda/XXX_cuda.cu</code>。</p>
+<p>模板里已经内置了两个坑的防护，<strong>不要删</strong>：</p>
+<pre><code class="language-cpp">// 坑 1：n &lt; 4 时 ceil_div(n/4, threads) == 0，&lt;&lt;&lt;0, 256&gt;&gt;&gt; 报
+//       &quot;invalid configuration argument&quot;
+static inline int grid_for(int64_t work_items, int threads) {
+    int64_t b = ceil_div(work_items, threads);
+    if (b &lt; 1) b = 1;          // ← 这行救命
+    if (b &gt; 65535) b = 65535;  // grid x 维上限
+    return static_cast&lt;int&gt;(b);
+}
+
+// 坑 2：float4 要求 16 字节对齐。x[1:] 这类「本来就连续、只是带 offset」
+//       的张量，contiguous() 不会重新分配，data_ptr 只偏移 4 字节 → 崩
+static inline bool aligned16(const void* p) {
+    return (reinterpret_cast&lt;uintptr_t&gt;(p) &amp; 0xF) == 0;
+}
+</code></pre>
+<hr>
+<h3>步骤 3 · 声明 <code>csrc/ops.h</code></h3>
+<p>在 <code>namespace custom_ops</code> 里加顶层声明，在 <code>cpu</code> / <code>cuda</code> / <code>npu</code> 三个子命名空间里加实现声明：</p>
+<pre><code class="language-cpp">namespace custom_ops {
+
+torch::Tensor xxx_forward(const torch::Tensor&amp; x);
+torch::Tensor xxx_backward(const torch::Tensor&amp; x, const torch::Tensor&amp; dy);
+
+namespace cpu {
+    torch::Tensor xxx_forward_cpu(const torch::Tensor&amp; x);
+    torch::Tensor xxx_backward_cpu(const torch::Tensor&amp; x, const torch::Tensor&amp; dy);
+}
+
+namespace cuda {
+#ifdef WITH_CUDA
+    torch::Tensor xxx_forward_cuda(const torch::Tensor&amp; x);
+    torch::Tensor xxx_backward_cuda(const torch::Tensor&amp; x, const torch::Tensor&amp; dy);
+#else
+    // 没开 CUDA 时必须给 inline stub，否则 ops/XXX.cpp 里那句
+    // cuda::xxx_forward_cuda(x) 链接期找不到符号
+    inline torch::Tensor xxx_forward_cuda(const torch::Tensor&amp;) {
+        TORCH_CHECK(false, &quot;CUDA backend not compiled&quot;);
+    }
+    inline torch::Tensor xxx_backward_cuda(const torch::Tensor&amp;, const torch::Tensor&amp;) {
+        TORCH_CHECK(false, &quot;CUDA backend not compiled&quot;);
+    }
+#endif
+}
+
+namespace npu {
+    torch::Tensor xxx_forward_npu(const torch::Tensor&amp; x);
+    torch::Tensor xxx_backward_npu(const torch::Tensor&amp; x, const torch::Tensor&amp; dy);
+}
+}
+</code></pre>
+<blockquote>
+<p>NPU 不用 <code>#ifdef</code> stub，因为 <code>npu/XXX_npu.cpp</code> 里自己用 <code>#ifdef WITH_NPU</code> 分了真假两条路，假的那条直接 <code>TORCH_CHECK(false, ...)</code> 再 <code>return {}</code>。</p>
+</blockquote>
+<hr>
+<h3>步骤 4 · dispatch 层 <code>csrc/ops/XXX.cpp</code></h3>
+<pre><code class="language-cpp">#include &lt;torch/torch.h&gt;
+#include &quot;ops.h&quot;
+#include &quot;dispatch.h&quot;
+
+namespace custom_ops {
+
+torch::Tensor xxx_forward(const torch::Tensor&amp; x) {
+    CHECK_INPUT_DTYPE(x, &quot;x&quot;, torch::kFloat32);
+    torch::Tensor out;
+    // 注意是 5 个参数：device / op_name / cpu / cuda / npu
+    // op_name 必须是字符串字面量，宏里靠相邻字面量拼接 op_name &quot; : ...&quot;
+    DISPATCH_DEVICE(x.device(), &quot;xxx_forward&quot;,
+        /* cpu  */ out = cpu::xxx_forward_cpu(x);,
+        /* cuda */ out = cuda::xxx_forward_cuda(x);,
+        /* npu  */ out = npu::xxx_forward_npu(x);
+    );
+    return out;
+}
+
+torch::Tensor xxx_backward(const torch::Tensor&amp; x, const torch::Tensor&amp; dy) {
+    CHECK_INPUT_DTYPE(x, &quot;x&quot;, torch::kFloat32);
+    CHECK_INPUT_DTYPE(dy, &quot;dy&quot;, torch::kFloat32);
+    torch::Tensor dx;
+    DISPATCH_DEVICE(x.device(), &quot;xxx_backward&quot;,
+        /* cpu  */ dx = cpu::xxx_backward_cpu(x, dy);,
+        /* cuda */ dx = cuda::xxx_backward_cuda(x, dy);,
+        /* npu  */ dx = npu::xxx_backward_npu(x, dy);
+    );
+    return dx;
+}
+
+}  // namespace custom_ops
+</code></pre>
+<hr>
+<h3>步骤 5 · <code>csrc/python/binding.cpp</code></h3>
+<p><strong>这个文件有两套注册，都要加，少一套就从某个入口调不到。</strong></p>
+<pre><code class="language-cpp">// ---- 第一套：pybind11，让 custom_ops._C.xxx_forward(x) 可用 ----
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    // ... 已有的 silu ...
+    m.def(&quot;xxx_forward&quot;, &amp;custom_ops::xxx_forward,
+          &quot;XXX forward&quot;, py::arg(&quot;x&quot;));
+    m.def(&quot;xxx_backward&quot;, &amp;custom_ops::xxx_backward,
+          &quot;XXX backward&quot;, py::arg(&quot;x&quot;), py::arg(&quot;dy&quot;));
+}
+
+// ---- 第二套：TORCH_LIBRARY，让 torch.ops.custom_ops.xxx_forward 可用 ----
+TORCH_LIBRARY(custom_ops, m) {
+    // ... 已有的 silu ...
+    m.def(&quot;xxx_forward(Tensor x) -&gt; Tensor&quot;);
+    m.def(&quot;xxx_backward(Tensor x, Tensor dy) -&gt; Tensor&quot;);
+}
+
+// 三个 IMPL 各自加两行
+TORCH_LIBRARY_IMPL(custom_ops, CPU, m) {
+    m.impl(&quot;xxx_forward&quot;,  &amp;custom_ops::cpu::xxx_forward_cpu);
+    m.impl(&quot;xxx_backward&quot;, &amp;custom_ops::cpu::xxx_backward_cpu);
+}
+
+#ifdef WITH_CUDA
+TORCH_LIBRARY_IMPL(custom_ops, CUDA, m) {
+    m.impl(&quot;xxx_forward&quot;,  &amp;custom_ops::cuda::xxx_forward_cuda);
+    m.impl(&quot;xxx_backward&quot;, &amp;custom_ops::cuda::xxx_backward_cuda);
+}
+#endif
+
+#ifdef WITH_NPU
+TORCH_LIBRARY_IMPL(custom_ops, PrivateUse1, m) {
+    m.impl(&quot;xxx_forward&quot;,  &amp;custom_ops::npu::xxx_forward_npu);
+    m.impl(&quot;xxx_backward&quot;, &amp;custom_ops::npu::xxx_backward_npu);
+}
+#endif
+</code></pre>
+<blockquote>
+<p><strong>为什么两套都要</strong>：<code>autograd.py</code> 走的是 pybind11（<code>from custom_ops import _C</code>），而 <code>TORCH_LIBRARY</code> 那套是给 <code>torch.compile</code> / <code>torch.ops</code> 调用用的。只加一套，另一种调用方式就静默失败。</p>
+</blockquote>
+<hr>
+<h3>步骤 6 · <code>setup.py</code></h3>
+<pre><code class="language-python">cpu_src = [
+    os.path.join(CSRC, &quot;cpu/silu_cpu.cpp&quot;),
+    os.path.join(CSRC, &quot;cpu/xxx_cpu.cpp&quot;),      # ← 新增
+]
+cuda_src = [
+    os.path.join(CSRC, &quot;cuda/silu_cuda.cu&quot;),
+    os.path.join(CSRC, &quot;cuda/xxx_cuda.cu&quot;),     # ← 新增
+] if BUILD_CUDA else []
+npu_src = [
+    os.path.join(CSRC, &quot;npu/silu_npu.cpp&quot;),
+    os.path.join(CSRC, &quot;npu/xxx_npu.cpp&quot;),      # ← 新增
+] if BUILD_NPU else []
+
+sources = [
+    os.path.join(CSRC, &quot;ops/silu.cpp&quot;),
+    os.path.join(CSRC, &quot;ops/xxx.cpp&quot;),          # ← 新增
+    os.path.join(CSRC, &quot;python/binding.cpp&quot;),
+] + cpu_src + cuda_src + npu_src
+</code></pre>
+<hr>
+<h3>步骤 7 · Python 包装层</h3>
+<p><strong><code>custom_ops/autograd.py</code></strong>：</p>
+<pre><code class="language-python">class _XXXFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor) -&gt; torch.Tensor:
+        ctx.save_for_backward(x)
+        return _C.xxx_forward(x)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        (x,) = ctx.saved_tensors
+        return _C.xxx_backward(x, dy)
+</code></pre>
+<p><strong><code>custom_ops/functional.py</code></strong>：</p>
+<pre><code class="language-python">def xxx(x: torch.Tensor) -&gt; torch.Tensor:
+    if not x.is_floating_point():
+        raise TypeError(f&quot;xxx expects floating point input, got {x.dtype}&quot;)
+    if x.dtype != torch.float32:
+        # 非 fp32 走 cast 路径：功能正确，但性能数字不代表 kernel 本身
+        return _XXXFunction.apply(x.float()).to(x.dtype)
+    return _XXXFunction.apply(x)
+</code></pre>
+<p><strong><code>custom_ops/modules.py</code></strong>：</p>
+<pre><code class="language-python">class XXX(nn.Module):
+    def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
+        return xxx(x)
+    def extra_repr(self) -&gt; str:
+        return &quot;inplace=False&quot;
+</code></pre>
+<p><strong><code>custom_ops/__init__.py</code></strong>：加进 <code>from .functional import ...</code>、<code>from .modules import ...</code>、<code>__all__</code>。</p>
+<hr>
+<h3>步骤 8 · 参考实现 <code>tests/harness/reference.py</code></h3>
+<p><strong>这是整条链路里最容易省、也最不能省的一步。</strong></p>
+<pre><code class="language-python">def xxx_ref_f64(x: torch.Tensor) -&gt; torch.Tensor:
+    &quot;&quot;&quot;float64 参考前向。返回 CPU 上的 double tensor。&quot;&quot;&quot;
+    xd = x.detach().cpu().double()
+    # TODO: 用 torch 原生算子组合出你的公式，全在 float64 上算
+    return xd
+
+def xxx_grad_ref_f64(x: torch.Tensor, dy: torch.Tensor) -&gt; torch.Tensor:
+    &quot;&quot;&quot;float64 参考反向。&quot;&quot;&quot;
+    xd  = x.detach().cpu().double()
+    dyd = dy.detach().cpu().double()
+    # TODO: 手写导数表达式，不要用 autograd 反推
+    return dyd
+</code></pre>
+<p><strong>为什么不直接拿 <code>torch.nn.functional.silu</code> 当标准答案</strong>：两个 float32 实现互相比较，只能看出「差多少」，看不出「谁更准」。要判断正确性，真值必须是更高精度的。</p>
+<hr>
+<h3>步骤 9 · 正确性测试</h3>
+<p>复制 <code>templates/new_op/test_correctness.py</code> → <code>tests/test_XXX_correctness.py</code>，全文替换 <code>XXX</code>，改三处：</p>
+<ol>
+<li><code>from harness.reference import xxx_ref_f64, xxx_grad_ref_f64</code></li>
+<li><code>BOUNDARY_VALUES</code> 换成你这个算子的敏感点（涉及 exp 的测 ±88.37，涉及除法的测 ±0 和极小值，涉及 log 的测 0 和负数）</li>
+<li><code>test_backward_matches_torch</code> 里的 <code>torch.nn.functional.xxx</code> 换成 torch 对应函数</li>
+</ol>
+<p><strong><code>backend</code> fixture 是自动注入的</strong>，由 <code>tests/conftest.py</code> 的 <code>pytest_generate_tests</code> 提供，不需要 import 也不需要声明。可用属性：</p>
+<pre><code class="language-python">backend.name              # &quot;cpu&quot; / &quot;cuda&quot; / &quot;npu&quot;
+backend.device            # torch.device
+backend.randn(shape, requires_grad=True, scale=1.0)
+backend.empty(shape) / backend.zeros(shape) / backend.ones(shape)
+backend.synchronize()     # CUDA/NPU 必须调，CPU 是空实现
+backend.tolerance_fwd     # 前向容差，CPU 2e-6 / CUDA 见 backends.py
+backend.tolerance_bwd     # 反向容差，CPU 5e-6
+</code></pre>
+<p><strong>容差怎么定</strong>：跑一遍看实际误差，取 <code>实测最大值 × 3</code> 且留一档余量。别直接抄 SiLU 的 2e-6 —— 用了 <code>fast_expf</code> 这类多项式近似的算子误差会大一个量级，用了标准 <code>expf</code> 的能压到 1e-7。</p>
+<blockquote>
+<p>⚠️ <strong>不要参考 <code>tests/test_silu.py</code></strong>。那个文件是旧的单后端测试，已被 <code>test_unified_correctness.py</code> 取代，pytest 已经 ignore 了。照着它写会绕回旧架构。</p>
+</blockquote>
+<hr>
+<h3>步骤 10 · benchmark</h3>
+<p><code>tests/bench_unified.py</code> 目前是 SiLU 硬编码的。两种加法：</p>
+<p><strong>方案 A（推荐，3 处小改）</strong> —— 抽一个 op 配置：</p>
+<pre><code class="language-python"># 文件顶部
+OPS = {
+    &quot;silu&quot;: {
+        &quot;fwd&quot;:     lambda x: custom_ops.silu(x),
+        &quot;fwd_ref&quot;: lambda x: torch.nn.functional.silu(x),
+    },
+    &quot;xxx&quot;: {                                                    # ← 新增
+        &quot;fwd&quot;:     lambda x: custom_ops.xxx(x),
+        &quot;fwd_ref&quot;: lambda x: torch.nn.functional.xxx(x),
+    },
+}
+</code></pre>
+<p>然后 <code>bench_one(backend, size_mb, op_name="silu")</code> 里把 <code>custom_ops.silu(x)</code> 换成 <code>OPS[op_name]["fwd"](x)</code>，<code>main()</code> 加一个 <code>--op</code> 参数。</p>
+<p><strong>方案 B（最省事）</strong> —— 复制 <code>bench_unified.py</code> 成 <code>bench_XXX.py</code>，改 <code>bench_one</code> 里那两行。加到第三个算子时再回头做方案 A。</p>
+<p><strong>benchmark 的字节口径</strong>（改算子时要跟着改）：</p>
+<ul>
+<li>前向 <code>8N</code>：读 x + 写 y，各 4 字节</li>
+<li>反向 <code>12N</code>：读 x + 读 dy + 写 dx，各 4 字节</li>
+</ul>
+<p>如果你的算子读写的张量个数不同（比如 LayerNorm 要读 mean/var），必须改 <code>fwd_bytes</code> / <code>bwd_bytes</code> 的系数，否则算出来的带宽是假的。</p>
+<hr>
+<h3>步骤 11 · 编译 + 验证</h3>
+<pre><code class="language-bash"># 编译（三个开关按需）
+./scripts/build_all.sh              # CPU + CUDA
+BUILD_NPU=1 ./scripts/build_all.sh  # 加 NPU
+
+# 冒烟
+python -c &quot;import torch, custom_ops; x=torch.randn(1024,device='cuda',requires_grad=True); custom_ops.xxx(x).sum().backward(); print('OK')&quot;
+
+# 正确性
+pytest tests/test_XXX_correctness.py -v
+pytest tests/test_XXX_correctness.py -v --backends cpu
+pytest tests/test_XXX_correctness.py -v --backends cpu,cuda
+
+# 性能
+python tests/bench_unified.py --backends cuda --op xxx
+</code></pre>
+<hr>
+<h2>3. 验证清单</h2>
+<p>编译前对一遍，能拦掉大部分返工：</p>
+<ul>
+<li>[ ] 反向公式<strong>手推</strong>过，不是凭感觉写的</li>
+<li>[ ] <code>ops.h</code> 里 CUDA 有 <code>#ifdef WITH_CUDA</code> 的 inline stub</li>
+<li>[ ] <code>DISPATCH_DEVICE</code> 传了 <strong>5</strong> 个参数，<code>op_name</code> 是<strong>字符串字面量</strong></li>
+<li>[ ] <code>binding.cpp</code> <strong>两套</strong>注册都加了（pybind11 + TORCH_LIBRARY）</li>
+<li>[ ] <code>setup.py</code> 的 <code>sources</code> 里加了 <code>ops/XXX.cpp</code>（最容易漏的一行，漏了链接期才报）</li>
+<li>[ ] <code>npu/XXX_npu.cpp</code> 的 <code>#else</code> stub 有 <code>return {};</code>（否则 <code>-Wall</code> 报 control reaches end of non-void）</li>
+<li>[ ] CUDA <code>grid_for()</code> 里 <code>max(1, ...)</code> 还在</li>
+<li>[ ] CUDA 向量路径有 <code>aligned16()</code> 检查</li>
+<li>[ ] <code>reference.py</code> 用 <strong>float64</strong> 算真值</li>
+<li>[ ] <code>test_correctness.py</code> 里的 <code>torch.nn.functional.xxx</code> 名字对得上（GELU 有 <code>approximate</code> 参数，默认值和你的实现要对齐）</li>
+</ul>
+<hr>
+<h2>4. 踩过的坑（SiLU 血泪版）</h2>
+<table>
+<thead>
+<tr>
+<th>报错</th>
+<th>根因</th>
+<th>修法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>'op_name' was not declared in this scope</code></td>
+<td>C 宏参数<strong>不跨宏可见</strong>。<code>_DISPATCH_NPU_BRANCH(npu_code)</code> 的宏体里写 <code>op_name</code>，它只是外层宏的参数，展开后成了未声明的标识符</td>
+<td>分支宏也要收 <code>op_name</code>：<code>_DISPATCH_NPU_BRANCH(op_name, npu_code)</code></td>
+</tr>
+<tr>
+<td><code>'CpuArch' does not name a type</code></td>
+<td><code>CpuArch</code> 定义在 <code>cpu/cpu_helpers.h</code> 的 <code>custom_ops::cpu</code> 里，不在 <code>dispatch.h</code></td>
+<td>在 <code>cpu_helpers.h</code> 里定义，<code>dispatch.h</code> 不要碰 CPU 概念（层次倒挂）</td>
+</tr>
+<tr>
+<td><code>cannot convert 'int' to '__m256i'</code></td>
+<td><code>_mm256_maskload_ps</code> 第二参数是<strong>向量掩码</strong>，传了 <code>_mm256_movemask_ps</code> 出来的 int。两者方向还相反</td>
+<td>用 <code>_mm256_cmpgt_epi32(_mm256_set1_epi32(remain), _mm256_setr_epi32(0..7))</code>。AVX-512 对应 <code>__mmask16</code>，不通用</td>
+</tr>
+<tr>
+<td>CUDA <code>invalid configuration argument</code></td>
+<td><code>n &lt; 4</code> 时 <code>ceil_div(n/4, threads) == 0</code>，<code>&lt;&lt;&lt;0, 256&gt;&gt;&gt;</code> 直接炸</td>
+<td><code>grid_for()</code> 里 <code>if (b &lt; 1) b = 1;</code></td>
+</tr>
+<tr>
+<td>CUDA <code>misaligned address</code></td>
+<td><code>float4</code> 要 16 字节对齐。<code>x[1:]</code> 这类带 offset 的张量 <code>contiguous()</code> 不重新分配</td>
+<td><code>aligned16()</code> 检查，不对就退标量 kernel</td>
+</tr>
+<tr>
+<td>反向全挂但正向全过</td>
+<td>公式错，多乘/少乘了一个因子。SiLU 把 <code>σ</code> 写成了 <code>x·σ</code></td>
+<td><strong>cpu 和 cuda 同时挂 → 一定是公式，不是 kernel</strong>。看 <code>actual/ref</code> 的比值，如果是常数或恰好等于某个输入，就是公式漏了因子</td>
+</tr>
+<tr>
+<td><code>control reaches end of non-void function</code></td>
+<td><code>TORCH_CHECK(false, ...)</code> 的失败路径会 throw，但编译器不据此判定函数不可达</td>
+<td>stub 里补 <code>return {};</code></td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2>5. 一个判断技巧</h2>
+<p><strong>多个后端同时挂 → 先怀疑共用的公式/接口层，不要各自去查 kernel。</strong></p>
+<p>SiLU 那次 <code>test_backward_shapes</code> 的 12 个用例（cpu 6 + cuda 6）全挂，如果按后端分别排查，会在两个地方重复走一遍弯路。真正的根因是 <code>cpu_helpers.h</code> 里的标量公式——所有后端都在复制同一个错误。</p>
+</article>
+
+<div class="article-foot">
+  <a class="back-link" href="index.html">← 返回文章列表</a>
+</div>
+
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <p style="margin:0">© 2026 LLLoveCode</p>
+    <ul class="footer-links">
+      <li><a href="https://github.com/llLoveCode" target="_blank" rel="noopener noreferrer">GitHub</a></li>
+      <li><a href="mailto:xiaozhi.glow@coze.email">Email</a></li>
+    </ul>
+  </div>
+</footer>
+
+</body>
+</html>
